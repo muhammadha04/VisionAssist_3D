@@ -296,21 +296,98 @@ namespace Microsoft.Azure.ObjectAnchors.Unity.Sample
             }
         }
 
-        void DisposeQueries()
+        // Queries replaced at runtime are not disposed immediately: a detection, a pending QueueQueriesInBounds
+        // or an environment-observation update may still be using them, and disposing a native ObjectQuery
+        // that is in use crashes the app. They are retired and disposed later in DisposeRetiredQueries().
+        private readonly List<KeyValuePair<float, List<TrackableObjectQuery>>> _retiredQueries = new List<KeyValuePair<float, List<TrackableObjectQuery>>>();
+        private const float RetiredQueryGraceSeconds = 3f;
+
+        /// <summary>Incremented every time the queries are (re)created, e.g. when ObservationMode is set.</summary>
+        public int QueryGeneration { get; private set; }
+
+        void DisposeQueries(bool immediate = false)
         {
             if (_trackableObjectQueries != null)
             {
-                foreach (var toq in _trackableObjectQueries)
+                if (immediate)
                 {
-                    toq.Dispose();
+                    foreach (var toq in _trackableObjectQueries)
+                    {
+                        toq.Dispose();
+                    }
+                }
+                else
+                {
+                    foreach (var toq in _trackableObjectQueries)
+                    {
+                        if (toq.EnvironmentObservation != null)
+                        {
+                            toq.EnvironmentObservation.enabled = false; // stop starting new observation updates
+                        }
+                    }
+                    _retiredQueries.Add(new KeyValuePair<float, List<TrackableObjectQuery>>(Time.realtimeSinceStartup, _trackableObjectQueries));
                 }
                 _trackableObjectQueries = null;
             }
+
+            if (immediate)
+            {
+                foreach (var retired in _retiredQueries)
+                {
+                    foreach (var toq in retired.Value)
+                    {
+                        toq.Dispose();
+                    }
+                }
+                _retiredQueries.Clear();
+            }
+        }
+
+        // Only called from Update while no detection is in flight.
+        void DisposeRetiredQueries()
+        {
+            for (int i = _retiredQueries.Count - 1; i >= 0; i--)
+            {
+                var retired = _retiredQueries[i];
+                if (Time.realtimeSinceStartup - retired.Key < RetiredQueryGraceSeconds)
+                {
+                    continue;
+                }
+                if (retired.Value.Any(toq => toq.EnvironmentObservation != null && toq.EnvironmentObservation.UpdateInProgress))
+                {
+                    continue;
+                }
+                foreach (var toq in retired.Value)
+                {
+                    try { toq.Dispose(); }
+                    catch (Exception ex) { Debug.LogWarning($"Disposing retired query failed: {ex.Message}"); }
+                }
+                _retiredQueries.RemoveAt(i);
+            }
+        }
+
+        bool IsCurrentQuerySet(IEnumerable<ObjectQuery> queries)
+        {
+            if (_trackableObjectQueries == null || queries == null)
+            {
+                return false;
+            }
+            foreach (var q in queries)
+            {
+                if (!_trackableObjectQueries.Any(toq => ReferenceEquals(toq.Query, q)))
+                {
+                    return false;
+                }
+            }
+            return true;
         }
 
         void InitializeQueries()
         {
             DisposeQueries();
+            // Anything already queued refers to the old queries.
+            _queryQueue = new ConcurrentQueue<Tuple<ObjectAnchorsBoundingBox, IEnumerable<ObjectQuery>>>();
+            QueryGeneration++;
             _trackableObjectQueries = _trackableObjectDataLoader.TrackableObjects.Select(InitializeQuery).ToList();
 
             // In principle, each ObjectQuery may have distinct observations of the environment, depending on differences in 
@@ -425,13 +502,20 @@ namespace Microsoft.Azure.ObjectAnchors.Unity.Sample
                 return;
             }
 
+            DisposeRetiredQueries();
+
             Action nextAction;
             Tuple<ObjectAnchorsBoundingBox, IEnumerable<ObjectQuery>> nextQuery;
             if (UpdateQueue.TryDequeue(out nextAction))
             {
-                nextAction();
+                try { nextAction(); }
+                catch (Exception ex) { Debug.LogException(ex); }
             }
-            else if (_queryQueue.TryDequeue(out nextQuery))
+            else if (_queryQueue.TryDequeue(out nextQuery) && !IsCurrentQuerySet(nextQuery.Item2))
+            {
+                Debug.Log("Dropping queued detection that refers to replaced queries");
+            }
+            else if (nextQuery != null)
             {
 
                 //log "before detect object"
@@ -442,7 +526,14 @@ namespace Microsoft.Azure.ObjectAnchors.Unity.Sample
 
                 DateTime _lastMeshUpdateTime = DateTime.MinValue;
                 //await and log how long it took
-                await _objectAnchorsService.DetectObjectAsync(nextQuery.Item2.ToArray());
+                try
+                {
+                    await _objectAnchorsService.DetectObjectAsync(nextQuery.Item2.ToArray());
+                }
+                catch (Exception ex)
+                {
+                    Debug.LogException(ex);
+                }
 
                 //ms is how long it took
                 Debug.Log("after // detect object: " + (DateTime.Now - _lastMeshUpdateTime).TotalMilliseconds + "ms");
@@ -475,7 +566,7 @@ namespace Microsoft.Azure.ObjectAnchors.Unity.Sample
 
         private void OnDestroy()
         {
-            DisposeQueries();
+            DisposeQueries(immediate: true);
 
             _trackableObjectDataLoader.Dispose();
             _trackableObjectDataLoader = null;
@@ -638,6 +729,7 @@ namespace Microsoft.Azure.ObjectAnchors.Unity.Sample
             Debug.Log("Queueing queries in bounds. + new coordinate System");
             List<ObjectQuery> nextQuerySet = new List<ObjectQuery>();
             SpatialGraph.SpatialGraphCoordinateSystem? coordinateSystem = null;
+            var queriesAtStart = _trackableObjectQueries;
 
 #if SPATIALCOORDINATESYSTEM_API_PRESENT
             var worldOrigin = ObjectAnchorsWorldManager.WorldOrigin;
@@ -647,6 +739,13 @@ namespace Microsoft.Azure.ObjectAnchors.Unity.Sample
             if (!coordinateSystem.HasValue)
             {
                 Debug.LogError("No coordinate system available.");
+                return;
+            }
+
+            // The queries may have been replaced (and retired) while we were awaiting: never queue those.
+            if (queriesAtStart == null || !ReferenceEquals(queriesAtStart, _trackableObjectQueries))
+            {
+                Debug.Log("Queries were replaced while preparing a detection; skipping.");
                 return;
             }
 

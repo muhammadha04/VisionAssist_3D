@@ -10,6 +10,7 @@
 // Keys:
 //   SPACE      (re)start detection: pauses AOA, removes all overlays, resumes a fresh session,
 //              starts recording head pose. No need for the hand-menu Start button.
+//              Uses Active observation by default: queries are recreated so no old scan is reused.
 //   M          the object was just moved -> start a move trial (needs a current overlay; the
 //              running session keeps going and must re-find the object at its new spot)
 //   ENTER      end the current move trial now (e.g. old overlay never disappears)
@@ -50,7 +51,13 @@ namespace Microsoft.Azure.ObjectAnchors.Unity.Sample
         public float DetectionTimeoutSeconds = 180f;
 
         [Tooltip("When Space restarts detection, wait at most this long for an in-flight AOA query to finish before resuming.")]
-        public float RestartWaitSeconds = 3f;
+        public float RestartWaitSeconds = 15f;
+
+        [Tooltip("Use Active observation (fresh depth scan, ignores the HoloLens room map). Queries are recreated on every Space, so each detection trial starts with no stored observations.")]
+        public bool UseActiveObservation = true;
+
+        [Tooltip("Move trial: when the object is re-detected at least MinMoveDistance away, remove the old (stale) instance and overlay.")]
+        public bool RemoveOldOverlayOnRedetect = true;
 
         [Tooltip("A move trial is ended after this many seconds.")]
         public float MoveTimeoutSeconds = 180f;
@@ -130,6 +137,7 @@ namespace Microsoft.Azure.ObjectAnchors.Unity.Sample
         private double _detectOverlayTime = -1;
         private float _detectCoverage;
         private bool _restarting;
+        private int _restartQueryGeneration = -1; // query generation to wait for before resuming (-1 = none)
         private double _sessionResumeTime = -1;
 
         // ---- move trial
@@ -255,7 +263,7 @@ namespace Microsoft.Azure.ObjectAnchors.Unity.Sample
         // ================================================================== detection trial
         private void StartDetectionTrial(double now)
         {
-            if (_phase != Phase.Idle) AbortTrial(now);
+            if (_phase != Phase.Idle) AbortTrial(now, resumeService: false);
 
             _trialCounter++;
             _phase = Phase.Detecting;
@@ -278,7 +286,17 @@ namespace Microsoft.Azure.ObjectAnchors.Unity.Sample
             }
             int cleared = ClearAllInstances();
 
-            LogEvent("detect_trial_start", Guid.Empty, Guid.Empty, null, 0, $"cleared={cleared}");
+            // Recreate the AOA queries (disposing them drops all accumulated observations). In Active mode this
+            // means the object can only be detected from depth data captured after this key press.
+            var trackerForMode = ObjectTracker.Instance;
+            _restartQueryGeneration = -1;
+            if (trackerForMode != null)
+            {
+                _restartQueryGeneration = trackerForMode.QueryGeneration + 1;
+                trackerForMode.ObservationMode = UseActiveObservation ? ObjectObservationMode.Active : ObjectObservationMode.Ambient;
+            }
+
+            LogEvent("detect_trial_start", Guid.Empty, Guid.Empty, null, 0, $"cleared={cleared} observation={(UseActiveObservation ? "active" : "ambient")}");
             Beep(_beepStart);
             _lastResult = $"Trial {_trialCounter}: restarting detection...";
         }
@@ -313,8 +331,10 @@ namespace Microsoft.Azure.ObjectAnchors.Unity.Sample
             // Anything that finishes detecting while we restart belongs to the old session: drop it.
             ClearAllInstances();
 
+            // Resume only when no detection is in flight and the new (fresh) queries have been created.
             bool queryBusy = tracker != null && tracker.QueryActive;
-            if (queryBusy && now - _trialStart < RestartWaitSeconds) return;
+            bool queriesPending = tracker != null && _restartQueryGeneration >= 0 && tracker.QueryGeneration < _restartQueryGeneration;
+            if ((queryBusy || queriesPending) && now - _trialStart < RestartWaitSeconds) return;
 
             try { _service.Resume(); }
             catch (Exception ex) { Debug.LogWarning($"[DetectionBenchmark] Resume failed: {ex.Message}"); return; }
@@ -468,11 +488,15 @@ namespace Microsoft.Azure.ObjectAnchors.Unity.Sample
         }
 
         // ================================================================== shared trial logic
-        private void AbortTrial(double now)
+        private void AbortTrial(double now, bool resumeService = true)
         {
             if (_phase == Phase.Detecting) FinishDetectionTrial(now, "aborted");
             else if (_phase == Phase.Moving) FinishMoveTrial(now, "aborted");
-            if (_restarting) { _restarting = false; try { _service?.Resume(); } catch (Exception) { } }
+            if (_restarting)
+            {
+                _restarting = false;
+                if (resumeService) { try { _service?.Resume(); } catch (Exception) { } }
+            }
         }
 
         private void CheckTrialProgress(double now)
@@ -558,6 +582,18 @@ namespace Microsoft.Azure.ObjectAnchors.Unity.Sample
                 {
                     _moveNew = info;
                     _newEventTime = ev.Time;
+
+                    // Paused instances are never re-checked by AOA, so the stale overlay would stay forever.
+                    // One chair in the scene: a detection >= MinMoveDistance away replaces the old one.
+                    if (RemoveOldOverlayOnRedetect && _service != null)
+                    {
+                        foreach (var oldId in _moveOld.Keys.ToList())
+                        {
+                            try { _service.RemoveObjectInstance(oldId); }
+                            catch (Exception ex) { Debug.LogWarning($"[DetectionBenchmark] RemoveObjectInstance failed: {ex.Message}"); }
+                        }
+                        LogEventAt(ev.Time, "old_overlay_replaced", info.InstanceId, info.ModelId, info.Center, 0, $"removed={_moveOld.Count}");
+                    }
                 }
             }
             else if (_oldPositionRedetectTime < 0)

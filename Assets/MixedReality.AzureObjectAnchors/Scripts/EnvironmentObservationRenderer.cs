@@ -42,20 +42,30 @@ public class EnvironmentObservationRenderer : MonoBehaviour
         }
     }
 
+    /// <summary>True while an observation update is using the query (it must not be disposed then).</summary>
+    public bool UpdateInProgress => _updateInProgress;
+
     async void Update()
     {
-        if (!_updateInProgress && (DateTime.Now - _lastMeshUpdateTime) > TimeSpan.FromSeconds(0.5))
+        if (Query != null && !_updateInProgress && (DateTime.Now - _lastMeshUpdateTime) > TimeSpan.FromSeconds(0.5))
         {
             _updateInProgress = true;
             Debug.Log("Updating environment observation renderer mesh");
-            EnvironmentObservation observation = await Query.ComputeLatestEnvironmentObservationAsync(EnvironmentTopology);
-#if SPATIALCOORDINATESYSTEM_API_PRESENT
-            ObjectAnchorsLocation? observationLocation = await _mesh.LocateAndSetFromEnvironmentObservation(observation);
-            if (observationLocation.HasValue)
+            try
             {
-                transform.SetPositionAndRotation(observationLocation.Value.Position, observationLocation.Value.Orientation);
-            }
+                EnvironmentObservation observation = await Query.ComputeLatestEnvironmentObservationAsync(EnvironmentTopology);
+#if SPATIALCOORDINATESYSTEM_API_PRESENT
+                ObjectAnchorsLocation? observationLocation = await _mesh.LocateAndSetFromEnvironmentObservation(observation);
+                if (this != null && observationLocation.HasValue)
+                {
+                    transform.SetPositionAndRotation(observationLocation.Value.Position, observationLocation.Value.Orientation);
+                }
 #endif
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning($"Environment observation update failed: {ex.Message}");
+            }
 
             _lastMeshUpdateTime = DateTime.Now;
             _updateInProgress = false;
