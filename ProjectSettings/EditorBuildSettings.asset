@@ -6,6 +6,9 @@ EditorBuildSettings:
   serializedVersion: 2
   m_Scenes:
   - enabled: 1
+    path: Assets/MixedReality.AzureObjectAnchors/Scenes/PlacementComparison.unity
+    guid: ea3387142dba42ab880e982fca459cb3
+  - enabled: 1
     path: Assets/MixedReality.AzureObjectAnchors/Scenes/DetectionBenchmark.unity
     guid: 1c968e6017314b3786914d8572fb9dc9
   - enabled: 0
